@@ -1169,8 +1169,10 @@ def revision_prompt(state: GameState, correction: str) -> str:
         old.turn.narrative,
         '',
         f'The reader asks for this correction: {correction}',
-        'Write the passage again with the correction applied, keeping everything else as close to the original as you can.'
-        ' Every other field of your response must match the corrected passage.',
+        (
+            'Write the passage again with the correction applied, keeping everything else as close to the original as you can.'
+            ' Every other field of your response must match the corrected passage.'
+        ),
     ]
     return '\n'.join(parts)
 
