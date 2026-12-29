@@ -23,7 +23,7 @@ from lxml import etree
 from calibre import guess_type, prints
 from calibre.constants import __appname__, __version__, filesystem_encoding
 from calibre.ebooks import escape_xpath_attr
-from calibre.ebooks.metadata import MetaInformation, check_isbn, string_to_authors
+from calibre.ebooks.metadata import MetaInformation, check_isbn, null_remover, string_to_authors
 from calibre.ebooks.metadata.book.base import Metadata
 from calibre.ebooks.metadata.toc import TOC
 from calibre.ebooks.metadata.utils import parse_opf
@@ -39,7 +39,7 @@ from polyglot.urllib import unquote
 
 if TYPE_CHECKING:
     import unittest
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from datetime import datetime
 
     from _typeshed import SupportsRead
@@ -466,7 +466,7 @@ class MetadataField[T = str]:
             except Exception:
                 return None
         if hasattr(ans, 'strip'):
-            ans = ans.strip()  # ty: ignore[call-non-callable] strings are stripped
+            ans = ans.strip()  # ty: ignore[not-callable] strings are stripped
         return ans
 
     def __get__(self, obj: OPF, type: type | None = None) -> T | None:
@@ -1399,7 +1399,8 @@ class OPF:  # {{{
             raw = (f'<?xml version="1.0"  encoding="{encoding.upper()}"?>\n').encode('ascii') + raw
         return raw
 
-    def smart_update(self, mi: Metadata, replace_metadata: bool = False, apply_null: bool = False) -> None:
+    def smart_update(self, mi: Metadata, replace_metadata: bool = False, apply_null: bool = False, null_fields: Collection[str] = ()) -> None:
+        remove_null = null_remover(apply_null, null_fields)
         for attr in (
             'title',
             'authors',
@@ -1423,14 +1424,14 @@ class OPF:  # {{{
                 val = float(val)
             is_null = val is None or val in ((), [], (None, None), {}) or (attr == 'rating' and (not val or val < 0.1))
             if is_null:
-                if apply_null and attr in {'series', 'tags', 'isbn', 'comments', 'publisher', 'rating'}:
+                if remove_null(attr) and attr in {'series', 'tags', 'isbn', 'comments', 'publisher', 'rating'}:
                     setattr(self, attr, ([] if attr == 'tags' else None))
             else:
                 setattr(self, attr, val)
         langs = getattr(mi, 'languages', [])
         if langs == ['und']:
             langs = []
-        if apply_null or langs:
+        if remove_null('languages') or langs:
             self.languages = langs or []
         temp = self.to_book_metadata()
         temp.remove_stale_user_metadata(mi)
@@ -1945,7 +1946,7 @@ def suite() -> unittest.TestSuite:
             )
             self.opf = OPF(self.stream, os.getcwd())
 
-        def testReading(self, opf: OPF | None = None) -> None:
+        def test_reading(self, opf: OPF | None = None) -> None:
             if opf is None:
                 opf = self.opf
             self.assertEqual(opf.title, 'A Cool & \xa9 \xdf Title')
@@ -1961,7 +1962,7 @@ def suite() -> unittest.TestSuite:
             self.assertEqual(list(opf.itermanifest())[0].get('href'), 'a ~ b')
             self.assertEqual(opf.get_identifiers(), {'isbn': '123456789', 'dummy': 'dummy'})
 
-        def testWriting(self) -> None:
+        def test_writing(self) -> None:
             for test in [
                 ('title', 'New & Title'),
                 ('authors', ['One', 'Two']),
@@ -1978,16 +1979,16 @@ def suite() -> unittest.TestSuite:
 
             self.opf.render()
 
-        def testCreator(self) -> None:
+        def test_creator(self) -> None:
             opf = OPFCreator(os.getcwd(), self.opf)
             buf = io.BytesIO()
             opf.render(buf)
             raw = buf.getvalue()
-            self.testReading(opf=OPF(io.BytesIO(raw), os.getcwd()))
+            self.test_reading(opf=OPF(io.BytesIO(raw), os.getcwd()))
 
-        def testSmartUpdate(self) -> None:
+        def test_smart_update(self) -> None:
             self.opf.smart_update(MetaInformation(self.opf))
-            self.testReading()
+            self.test_reading()
 
         def test_opf_identifiers_are_escaped(self) -> None:
             evil = 'x</dc:identifier><dc:title>injected</dc:title><dc:identifier>&amp;'

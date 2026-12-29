@@ -242,7 +242,7 @@ class StoryView(TextDisplayMixin, MomentumScrollMixin, QTextBrowser):
         self.edit_turn_action: QAction | None = None
         self.setup_text_display()
 
-    def wheelEvent(self, a0: QWheelEvent | None) -> None:  # ty: ignore[lost-keyword-for-regular-parameter]
+    def wheelEvent(self, a0: QWheelEvent | None) -> None:
         if not self.zoom_wheel_event(a0):
             MomentumScrollMixin.wheelEvent(self, a0)
 

@@ -32,14 +32,15 @@ from calibre.prints import debug_print
 from calibre.ptempfile import PersistentTemporaryFile, TemporaryDirectory, better_mktemp
 from calibre.utils.config_base import prefs
 from calibre.utils.date import parse_date
+from calibre.utils.filenames import is_path_inside
 from calibre.utils.localization import _
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     import apsw
     import bs4
-    from css_parser.css import CSSPageRule, CSSStyleRule, CSSStyleSheet
+    from kgcss import PageRule, StyleRule, Stylesheet
     from qt.core import QWidget
 
     from calibre.db.legacy import LibraryDatabase
@@ -144,11 +145,43 @@ def imageid_keep_ext_dot(ImageID: str) -> str:
     return stem.replace('.', '_') + sep + ext if sep else ImageID
 
 
+def device_db_rows[T](cursor: Iterable[T]) -> Iterator[T]:
+    """
+    Iterate over the rows of cursor, reporting text that is not valid UTF-8,
+    which only a corrupted device database has, to the user
+    """
+    rows = iter(cursor)
+    while True:
+        try:
+            row = next(rows)
+        except StopIteration:
+            return
+        except UnicodeDecodeError as e:
+            from calibre.devices.errors import UserFeedback
+
+            raise UserFeedback(
+                _('The Kobo database is corrupted - See details'),
+                _(
+                    'The database on your Kobo has text that is not valid, which means it is corrupted.'
+                    ' Log out of the Kobo and log in again to make it rebuild its database.'
+                )
+                + f'\n\n{e}',
+                UserFeedback.ERROR,
+            ) from e
+        yield row
+
+
 def any_in(haystack: str, *needles: str) -> bool:
     return any(n in haystack for n in needles)
 
 
 GENERIC_GUI_NAME = 'Kobo eReader'
+
+
+def safe_image_id(image_id: str) -> str:
+    "The ImageId comes from the database on the device, make sure it is a single path component"
+    ans = image_id.replace('/', '_').replace('\\', '_')
+    return '_' if ans in ('', '.', '..') else ans
 
 
 class KOBO(USBMS):
@@ -237,7 +270,7 @@ class KOBO(USBMS):
     ]
 
     EXTRA_CUSTOMIZATION_DEFAULT = [
-        ', '.join(['tags']),  # ruff: ignore[static-join-to-f-string]
+        ', '.join(['tags']),  # ruff: ignore[unnecessary-str-join]
         True,
         True,
         True,
@@ -543,12 +576,15 @@ class KOBO(USBMS):
                 cursor.execute(query)
 
             changed = False
-            for row in cursor:
+            for row in device_db_rows(cursor):
                 # self.report_progress((i+1) / float(numrows), _('Getting list of books on device...'))
                 if not hasattr(row['ContentID'], 'startswith') or row['ContentID'].startswith('file:///usr/local/Kobo/help/'):
                     # These are internal to the Kobo device and do not exist
                     continue
                 path = self.path_from_contentid(row['ContentID'], row['ContentType'], row['MimeType'], oncard)
+                if not self.is_path_on_device(path):
+                    debug_print('Ignoring book with a path outside the device:', path)
+                    continue
                 mime = mime_type_ext(path_to_ext(path)) if path.find('kepub') == -1 else 'application/epub+zip'
                 # debug_print("mime:", mime)
                 if oncard not in {'carda', 'cardb'} and not row['ContentID'].startswith('file:///mnt/sd/'):
@@ -684,7 +720,7 @@ class KOBO(USBMS):
         if ImageID is not None:
             path_prefix = KOBO_ROOT_DIR_NAME + '/images/'
             assert self._main_prefix is not None
-            path = self._main_prefix + path_prefix + ImageID
+            path = self._main_prefix + path_prefix + safe_image_id(ImageID)
 
             file_endings = (
                 ' - iPhoneThumbnail.parsed',
@@ -712,6 +748,9 @@ class KOBO(USBMS):
         for i, path in enumerate(paths):
             self.report_progress((i + 1) / float(len(paths)), _('Removing books from device...'))
             path = self.normalize_path(path)
+            if not self.is_path_on_device(path):
+                debug_print('Not deleting book with a path outside the device:', path)
+                continue
             # print('Delete file normalized path: ' + path)
             extension = os.path.splitext(path)[1]
             ContentType = self.get_content_type_from_extension(extension) if extension else self.get_content_type_from_path(path)
@@ -854,6 +893,10 @@ class KOBO(USBMS):
 
     def isTolinoDevice(self) -> bool:
         return False
+
+    def is_path_on_device(self, path: str) -> bool:
+        "Paths are created from the ContentID in the database on the device, make sure they cannot point outside it"
+        return any(prefix and is_path_inside(prefix, path) for prefix in (self._main_prefix, self._card_a_prefix))
 
     def path_from_contentid(self, ContentID: str, ContentType: str, MimeType: str, oncard: str | None) -> str:
         path = ContentID
@@ -1276,7 +1319,7 @@ class KOBO(USBMS):
                 if ImageID is not None:
                     path_prefix = KOBO_ROOT_DIR_NAME + '/images/'
                     assert self._main_prefix is not None
-                    path = self._main_prefix + path_prefix + ImageID
+                    path = self._main_prefix + path_prefix + safe_image_id(ImageID)
 
                     file_endings = {
                         ' - iPhoneThumbnail.parsed': (103, 150),
@@ -1630,7 +1673,7 @@ class KOBO(USBMS):
             else:
                 mi.comments = prettify(user_notes_soup)
             # Update library comments
-            db.set_comment(db_id, mi.comments)  # ty: ignore[missing-attribute] legacy setter added dynamically in calibre.db.legacy
+            db.set_comment(db_id, mi.comments)
 
             # Add bookmark file to db_id
             # NOTE: As it is, this copied the book from the device back to the library. That meant it replaced the
@@ -2517,7 +2560,7 @@ class KOBOTOUCH(KOBO):
 
             changed = False
             i = 0
-            for row in cursor:
+            for row in device_db_rows(cursor):
                 i += 1
                 # self.report_progress((i) / float(books_on_device), _('Getting list of books on device...'))
                 show_debug = self.is_debugging_title(row['Title'])
@@ -2534,6 +2577,9 @@ class KOBOTOUCH(KOBO):
                     continue
                 externalId = None if row['ExternalId'] and len(row['ExternalId']) == 0 else row['ExternalId']
                 path = self.path_from_contentid(row['ContentID'], row['ContentType'], row['MimeType'], oncard, externalId)
+                if not self.is_path_on_device(path):
+                    debug_print('KoboTouch:books - ignoring book with a path outside the device:', path)
+                    continue
                 if show_debug:
                     debug_print(
                         f"KoboTouch:books - path='{path}'",
@@ -2706,7 +2752,7 @@ class KOBOTOUCH(KOBO):
                 debug_print(f'KoboTouch:imagefilename_from_imageID - no cover image found - ImageID={ImageID}')
         return None
 
-    def get_extra_css(self) -> tuple[str, CSSStyleSheet | None]:
+    def get_extra_css(self) -> tuple[str, Stylesheet | None]:
         css = ''
         sheet = None
         self.extra_css_options: dict[str, bool] = {}
@@ -2729,13 +2775,15 @@ class KOBOTOUCH(KOBO):
                 sheet, self.extra_css_options['has_widows_orphans'], self.extra_css_options['has_atpage'] = check_if_css_needs_modification(css)
         return css, sheet
 
-    def get_extra_css_rules(self, sheet: CSSStyleSheet, css_rule: int) -> list[CSSStyleRule | CSSPageRule]:
-        return list(sheet.cssRules.rulesOfType(css_rule))
+    def get_extra_css_page_rules(self, sheet: Stylesheet) -> list[PageRule]:
+        from kgcss import RuleType
 
-    def get_extra_css_rules_widow_orphan(self, sheet: CSSStyleSheet) -> list[CSSStyleRule | CSSPageRule]:
-        from css_parser.css import CSSRule
+        return sheet.rules.of_type(RuleType.PAGE)
 
-        return [r for r in self.get_extra_css_rules(sheet, CSSRule.STYLE_RULE) if (r.style['widows'] or r.style['orphans'])]
+    def get_extra_css_rules_widow_orphan(self, sheet: Stylesheet) -> list[StyleRule]:
+        from kgcss import RuleType
+
+        return [r for r in sheet.rules.of_type(RuleType.STYLE) if (r.style.get_value('widows') or r.style.get_value('orphans'))]
 
     def upload_books(
         self,
@@ -2776,7 +2824,6 @@ class KOBOTOUCH(KOBO):
                 if kepubify and kepubify.lower() not in ('false', '0', 'no'):
                     kepubifiable.add(mi.uuid)
                     return True
-                return False
             return modify_css
 
         self.extra_css, self.extra_sheet = self.get_extra_css()
@@ -2866,7 +2913,7 @@ class KOBOTOUCH(KOBO):
         debug_print(f'KoboTouch:_modify_epub:Processing {metadata.author_sort} - {metadata.title}')
 
         # Currently only modifying CSS, so if no stylesheet, don't do anything
-        if not self.extra_sheet:
+        if self.extra_sheet is None:
             debug_print('KoboTouch:_modify_epub: no CSS file')
             return True
 
@@ -2874,22 +2921,19 @@ class KOBOTOUCH(KOBO):
         if not container:
             return False
 
-        from css_parser.css import CSSStyleSheet
-
         from calibre.ebooks.oeb.base import OEB_STYLES
 
         is_dirty = False
         for cssname, mt in container.mime_map.items():
             if mt in OEB_STYLES:
-                newsheet = container.parsed(cssname)
-                assert isinstance(newsheet, CSSStyleSheet)
-                oldrules = len(newsheet.cssRules)
+                newsheet = container.parsed_stylesheet(cssname)
+                oldrules = len(newsheet.rules)
 
                 # future css mods may be epub/kepub specific, so pass file extension arg
                 fileext = os.path.splitext(book_file)[-1].lower()
                 debug_print(f'KoboTouch:_modify_epub: Modifying {cssname}')
                 if self._modify_stylesheet(newsheet, fileext):
-                    debug_print(f'KoboTouch:_modify_epub:CSS rules {oldrules} -> {len(newsheet.cssRules)} ({cssname})')
+                    debug_print(f'KoboTouch:_modify_epub:CSS rules {oldrules} -> {len(newsheet.rules)} ({cssname})')
                     container.dirty(cssname)
                     is_dirty = True
 
@@ -2899,15 +2943,13 @@ class KOBOTOUCH(KOBO):
 
         return True
 
-    def _modify_stylesheet(self, sheet: CSSStyleSheet, fileext: str, is_dirty: bool = False) -> bool:
-        from css_parser.css import CSSRule
-
+    def _modify_stylesheet(self, sheet: Stylesheet, fileext: str, is_dirty: bool = False) -> bool:
         # if fileext in (EPUB_EXT, KEPUB_EXT):
 
         # if kobo extra css contains a @page rule
         # remove any existing @page rules in epub css
         if self.extra_css_options.get('has_atpage', False):
-            page_rules = self.get_extra_css_rules(sheet, CSSRule.PAGE_RULE)
+            page_rules = self.get_extra_css_page_rules(sheet)
             if len(page_rules) > 0:
                 debug_print('KoboTouch:_modify_stylesheet: Removing existing @page rules')
                 for rule in page_rules:
@@ -2921,15 +2963,16 @@ class KOBOTOUCH(KOBO):
             if len(widow_orphan_rules) > 0:
                 debug_print('KoboTouch:_modify_stylesheet: Removing existing widows/orphans attribs')
                 for rule in widow_orphan_rules:
-                    rule.style.removeProperty('widows')
-                    rule.style.removeProperty('orphans')
+                    rule.style.remove('widows')
+                    rule.style.remove('orphans')
                 is_dirty = True
 
         # append all rules from kobo extra css
         debug_print('KoboTouch:_modify_stylesheet: Append all kobo extra css rules')
         assert self.extra_sheet is not None
-        for extra_rule in self.extra_sheet.cssRules:
-            sheet.insertRule(extra_rule)
+        for extra_rule in self.extra_sheet.rules:
+            # A copy of the rule is inserted (porting.md §6.11)
+            sheet.add(extra_rule)
             is_dirty = True
 
         return is_dirty
@@ -3188,7 +3231,12 @@ class KOBOTOUCH(KOBO):
                     # Process any collections that exist
                     for category, books in collections.items():
                         debug_print(f"KoboTouch:update_device_database_collections - category='{category}' books={len(books)}")
-                        if create_collections and not (category in supportedcategories or category in readstatuslist or category in accessibilitylist):
+                        if create_collections and not (
+                            category in supportedcategories
+                            or category in readstatuslist
+                            or category in accessibilitylist
+                            or category in self.ignore_collections_names
+                        ):
                             self.check_for_bookshelf(connection, category)
                         # if category in self.bookshelvelist:
                         #     debug_print("Category: ", category, " id = ", readstatuslist.get(category))
@@ -3398,7 +3446,7 @@ class KOBOTOUCH(KOBO):
             path = os.path.join(path, f'{dir1}', f'{dir2}')
 
         if imageId:
-            path = os.path.join(path, imageId)
+            path = os.path.join(path, safe_image_id(imageId))
         return path
 
     def _calculate_kobo_cover_size(
