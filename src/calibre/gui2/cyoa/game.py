@@ -1220,9 +1220,7 @@ class GameWidget(QWidget):
         self.streaming_pin_value = -1
         if (vsb := self.story_view.verticalScrollBar()) is not None:
             vsb.setValue(vsb.maximum())
-        Thread(
-            name='CYOATurn', daemon=True, target=self.do_turn, args=(snapshot, player_input, interesting_event, revision, self.turn_call, plugin)
-        ).start()
+        Thread(name='CYOATurn', daemon=True, target=self.do_turn, args=(snapshot, player_input, interesting_event, revision, self.turn_call, plugin)).start()
 
     def do_turn(self, snapshot: GameState, player_input: str, interesting_event: bool, revision: str, call_number: int, plugin: AIProvider) -> None:
         def on_narrative(text: str) -> None:
